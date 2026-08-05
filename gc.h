@@ -2,7 +2,8 @@
 #define GC
 
 #include <stdlib.h>
-
+#include <intrin.h>
+#define __builtin__frame_address(x) ((void)x, _AddressOfReturnAddress())
 #ifdef DEBUG_GC
 #include <time.h>
 #include <stdio.h>
@@ -20,7 +21,7 @@
 #define CollectionThreshold 0.8
 #define GrowthFactor 2
 
-typedef struct gc_handle_t 
+typedef struct gc_handle_t
 {
 	int size;
 	void* ptr;
@@ -253,9 +254,7 @@ void gc_mark_handle(gc_t* map, void* ptr)
 
 		handle->flags |= GCHandleFlags_Mark;
 		//printf("Marking Pointer %p\n", handle);
-		for (char* p = (char*)handle->ptr;
-			p <= (char*)handle->ptr + handle->size - sizeof(void*);
-			p += sizeof(void*)) {
+		for (char* p = (char*)handle->ptr; p <= (char*)handle->ptr + handle->size - sizeof(void*); p += sizeof(void*)) {
 
 			gc_mark_handle(map, *(void**)p);
 		}
@@ -264,19 +263,31 @@ void gc_mark_handle(gc_t* map, void* ptr)
 
 void gc_mark_stack(gc_t* map)
 {
-	void* bottom = &map;
+	void* top = __builtin__frame_address(0);
+	void* bottom = map->stack;
 
-	void* top = map->stack;
+
 #ifdef DEBUG_GC
 	long start = clock();
-	printf("[GC] Marking Stack size: %d\n", top - bottom);
+	printf("[GC] Marking Stack size: %d\n", bottom - top);
 #endif
-
-
-	for (char* j = (char*)bottom; j < (char*)top; j += sizeof(void*))
+	if (top == bottom)
+		return;
+	if (bottom > top)
 	{
-		gc_mark_handle(map, *(void**)j);
+		for (char* j = (char*)bottom; j >= (char*)top; j -= sizeof(void*))
+		{
+			gc_mark_handle(map, *(void**)j);
+		}
 	}
+	else
+	{
+		for (char* j = (char*)top; j <= (char*)bottom; j += sizeof(void*))
+		{
+			gc_mark_handle(map, *(void**)j);
+		}
+	}
+
 
 #ifdef DEBUG_GC
 	printf("[GC] Marked stack in %dms\n", clock() - start);
