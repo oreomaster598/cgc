@@ -2,8 +2,6 @@
 #define GC
 
 #include <stdlib.h>
-#include <intrin.h>
-#define __builtin__frame_address(x) ((void)x, _AddressOfReturnAddress())
 #ifdef DEBUG_GC
 #include <time.h>
 #include <stdio.h>
@@ -20,6 +18,7 @@
 
 #define CollectionThreshold 0.8
 #define GrowthFactor 2
+#define ShrinkFactor 1
 
 typedef struct gc_handle_t
 {
@@ -57,6 +56,28 @@ typedef char bool;
 
 
 
+
+uint64 gc_hash(void* ptr);
+gc_t* gc_create(void* stack);
+void gc_hashmap_resize(gc_t* list, int factor);
+bool gc_gashmap_fit(gc_t* list);
+gc_handle_t* gc_allocate_handle(int size);
+bool gc_hashmap_remove(gc_t* list, void* ptr, bool allow_resize);
+gc_handle_t* gc_hashmap_get(gc_t* map, void* ptr);
+gc_handle_t* gc_hashmap_put(gc_t* map, int size);
+void gc_mark_handle(gc_t* map, void* ptr);
+void gc_mark_stack(gc_t* map);
+size_t gc_sweep(gc_t* map);
+#ifdef DEBUG_GC
+void gc_list_handles(gc_t* map);
+#endif
+void gc_collect(gc_t* gc);
+void* gc_alloc(gc_t* gc, int size);
+void* gc_alloc_ex(gc_t* gc, int size, void(*dtor)(void*));
+void gc_free(gc_t* gc);
+void gc_delete(gc_t* gc, void* ptr);
+
+#ifdef GC_IMPL
 
 int primes[] =
 {
@@ -141,13 +162,13 @@ void gc_hashmap_resize(gc_t* list, int factor)
 bool gc_gashmap_fit(gc_t* list)
 {
 	double load_factor = (double)list->count / (double)list->capacity;
-	while (load_factor > 0.9) {
+	while (load_factor > 0.85) {
 
 		gc_hashmap_resize(list, list->size_factor + GrowthFactor);
 		return true;
 	}
-	while (load_factor <= 0.1) {
-		gc_hashmap_resize(list, list->size_factor - GrowthFactor);
+	while (load_factor <= 0.15) {
+		gc_hashmap_resize(list, list->size_factor - ShrinkFactor);
 		return true;
 	}
 	return false;
@@ -165,7 +186,7 @@ gc_handle_t* gc_allocate_handle(int size)
 
 	return handle;
 }
-void gc_hashmap_remove(gc_t* list, void* ptr, bool allow_resize)
+bool gc_hashmap_remove(gc_t* list, void* ptr, bool allow_resize)
 {
 	// ignores unknown keys
 	size_t index = gc_hash(ptr) % list->capacity;
@@ -193,7 +214,7 @@ void gc_hashmap_remove(gc_t* list, void* ptr, bool allow_resize)
 			}
 			//free(cur);
 			list->count--;
-			return;
+			return true;
 		}
 		else {
 			// move on
@@ -201,17 +222,14 @@ void gc_hashmap_remove(gc_t* list, void* ptr, bool allow_resize)
 		}
 		cur = cur->next;
 	}
-
+	return false;
 }
 gc_handle_t* gc_hashmap_get(gc_t* map, void* ptr)
 {
 	int index = gc_hash(ptr) % map->capacity;
 
 	gc_handle_t* handle = map->handles[index];
-	if (index == 0)
-	{
-		gc_hash(ptr);
-	}
+
 	while (handle) {
 		if (handle->ptr == ptr) {
 			return handle;
@@ -253,7 +271,8 @@ void gc_mark_handle(gc_t* map, void* ptr)
 	{
 
 		handle->flags |= GCHandleFlags_Mark;
-		//printf("Marking Pointer %p\n", handle);
+//		printf("marked %p: %d\n", handle->ptr, handle->size);
+
 		for (char* p = (char*)handle->ptr; p <= (char*)handle->ptr + handle->size - sizeof(void*); p += sizeof(void*)) {
 
 			gc_mark_handle(map, *(void**)p);
@@ -263,8 +282,8 @@ void gc_mark_handle(gc_t* map, void* ptr)
 
 void gc_mark_stack(gc_t* map)
 {
-	void* top = __builtin__frame_address(0);
 	void* bottom = map->stack;
+	void* top = &bottom;//__builtin__frame_address(0);
 
 
 #ifdef DEBUG_GC
@@ -301,7 +320,7 @@ size_t gc_sweep(gc_t* map)
 	long start = clock();
 	printf("[GC] Sweeping handles\n");
 #endif
-
+	int marked = 0;
 	size_t total = 0;
 	for (size_t i = 0; i < map->capacity; ++i) {
 		gc_handle_t* chunk = map->handles[i];
@@ -311,6 +330,7 @@ size_t gc_sweep(gc_t* map)
 			if (chunk->flags & GCHandleFlags_Mark) {
 				chunk->flags &= ~GCHandleFlags_Mark;
 				chunk = chunk->next;
+				marked++;
 			}
 			else {
 				total++;
@@ -320,7 +340,7 @@ size_t gc_sweep(gc_t* map)
 
 				next = chunk->next;
 
-				gc_hashmap_remove(map, chunk->ptr, true);
+				gc_hashmap_remove(map, chunk->ptr, false);
 
 				free(chunk);
 
@@ -331,20 +351,40 @@ size_t gc_sweep(gc_t* map)
 		}
 	}
 #ifdef DEBUG_GC
+	printf("[GC] %d handles marked\n", marked);
+
 	printf("[GC] Swept %d handles in %dms\n", total, clock() - start);
 #endif
 	return total;
 }
+#ifdef DEBUG_GC
+void gc_list_handles(gc_t* map)
+{
+
+	long start = clock();
+	printf("[GC] Listing handles\n");
+	for (size_t i = 0; i < map->capacity; ++i) {
+		gc_handle_t* chunk = map->handles[i];
+		gc_handle_t* next = NULL;
+
+		while (chunk) {
+			printf("Handle: %p, Size: %d\n", chunk->ptr, chunk->size);
+			chunk = next;		
+		}
+	}
+}
+#endif
 
 void gc_collect(gc_t* gc)
 {
+	bool from_alloc = gc->count > gc->sweep_limit; // was this collection triggered by an allocation
+
 #ifdef DEBUG_GC
-	printf("[GC] Collection triggered. %d/%d handles\n", gc->count, gc->capacity);
+	printf("[GC] Collection triggered. %d/%d handles, forced: %d\n", gc->count, gc->capacity, !from_alloc);
 #endif
 
 	gc_mark_stack(gc);
-	size_t swept = gc_sweep(gc);
-	if (swept == 0)
+	if (!gc_sweep(gc) && from_alloc)
 	{
 		gc_hashmap_resize(gc, gc->size_factor + GrowthFactor);
 	}
@@ -405,5 +445,14 @@ void gc_free(gc_t* gc)
 	free(gc->handles);
 	free(gc);
 }
-
+void gc_delete(gc_t* gc, void* ptr)
+{
+	if(gc_hashmap_remove(gc, ptr, true))
+		free(ptr - sizeof(gc_handle_t));
+#ifdef DEBUG_GC
+	else
+		printf("[GC] Invalid Pointer %p\n", ptr);
+#endif // DEB
+}
+#endif // GC_IMPL
 #endif // GC
